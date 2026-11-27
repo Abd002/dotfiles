@@ -1,0 +1,1002 @@
+#!/usr/bin/env python3
+"""vocab: look up English (meaning, Arabic, real pronunciation) and remember it with Anki.
+
+  vocab                    look up the selected text (Super+D)
+  vocab TEXT               look up TEXT
+  vocab list               your saved words (Super+Space -> Vocab)
+  vocab print TEXT         show the lookup in the terminal
+  vocab speak WORD [us|uk] say a word
+  vocab save WORD          look up WORD and save it
+  vocab flush [--wait]     send words saved while Anki was closed
+
+Sources: Wiktionary (meanings, examples, IPA, human recordings, Arabic per meaning),
+Google through translate-shell (ranked Arabic meanings, sentences, voice), DeepL for
+sentences when ~/.config/vocab/deepl.key exists, espeak-ng when offline.
+Saved words live in ~/.local/share/vocab and in Anki (deck "English") via AnkiConnect.
+"""
+import fcntl
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path.home()
+DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "vocab"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "vocab"
+CONF = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "vocab"
+WORDS = DATA / "words.json"
+UA = "vocab-lookup/1.0 (personal dotfiles script)"
+ANKI_URL = "http://127.0.0.1:8765"
+DECK, MODEL = "English", "English Vocab"
+FIELDS = ["Word", "IPA", "Arabic", "Meaning", "Example", "Audio"]
+ANKICONNECT = "2055492159"
+WRAP, LABEL = 70, 9  # message width and label column, in characters (monospace font)
+
+THEME = (
+    "window { width: 50em; } "
+    "mainbox { children: [ inputbar, message, listview ]; } "
+    "message { margin: 0 0 0.9em 0; padding: 0 0.3em; } "
+    "textbox { text-color: @fg; } "
+    "listview { lines: 7; fixed-height: false; }"
+)
+CARD_THEME = THEME + " mainbox { children: [ message, listview ]; }"
+ASK_THEME = "window { width: 30em; } mainbox { children: [ inputbar ]; } inputbar { margin: 0; }"
+DIM = "#9ca0b0"
+BLUE = "#7aa2f7"
+
+
+class Offline(Exception):
+    pass
+
+
+class NotFound(Exception):
+    pass
+
+
+class Busy(Exception):
+    """The site answered with an error (rate limit, outage); the network itself works."""
+
+
+class AnkiError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- network
+
+
+def get(url, timeout=8):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise NotFound(url) from e
+        raise Busy(f"HTTP {e.code}") from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise Offline(str(e)) from e
+
+
+def get_json(url):
+    return json.loads(get(url))
+
+
+def text_of(fragment):
+    """HTML or wiki markup -> plain text."""
+    s = re.sub(r"\[\[(?:[^|\]]*\|)?([^\]]*)\]\]", r"\1", fragment or "")
+    s = re.sub(r"<[^>]+>", "", s)
+    s = " ".join(html.unescape(s).split())
+    return re.sub(r"\s+([,;:.!?)])", r"\1", s)
+
+
+def fix_arabic(s):
+    """Undo terminal-style Arabic: letters stored right-to-left as pre-joined shapes (U+FB50-U+FEFF)."""
+    if not any("ﭐ" <= c <= "﻿" for c in s):
+        return s
+    s = s.replace("﻿", "").strip()
+    # character by character, so a pre-joined lam-alef "ﻻ" becomes "لا", not "ال"
+    return "".join(unicodedata.normalize("NFKC", c) for c in reversed(s))
+
+
+def bare(s):
+    """Arabic without short vowels / hamza marks, for comparing words."""
+    return "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.combining(c))
+
+
+# ---------------------------------------------------------------- Wiktionary
+
+
+def page(title):
+    return urllib.parse.quote(title.replace(" ", "_"), safe="")
+
+
+def wikitext(title):
+    url = (
+        "https://en.wiktionary.org/w/api.php?action=parse&prop=wikitext&format=json"
+        f"&formatversion=2&redirects=1&page={page(title)}"
+    )
+    data = get_json(url)
+    if "error" in data:
+        raise NotFound(title)
+    return data["parse"]["wikitext"]
+
+
+def english(src):
+    m = re.search(r"^==\s*English\s*==\s*$(.*?)(?=^==[^=]|\Z)", src, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+US = {"US", "GA", "GENAM", "AMERICAN", "NAMER", "USA"}
+UK = {"UK", "RP", "SSB", "BRITISH", "BRIT", "GB", "ENGLAND", "RECEIVED"}
+
+
+def accent_of(labels):
+    toks = {t.upper() for t in re.findall(r"[A-Za-z]+", labels or "")}
+    if toks & US:
+        return "us"
+    if toks & UK:
+        return "uk"
+    return None
+
+
+def pronunciation(sec):
+    """-> ({accent: IPA}, {accent: Commons file name}), accent = us | uk | any"""
+    ipa, audio = {}, {}
+    for line in sec.splitlines():
+        line_acc = accent_of(" ".join(re.findall(r"\{\{(?:a|accent)\|([^}]*)\}\}", line)))
+        for params in re.findall(r"\{\{IPA\|en\|([^}]*)\}\}", line):
+            parts = params.split("|")
+            named = dict(p.split("=", 1) for p in parts if "=" in p)
+            prons = [p.strip() for p in parts if "=" not in p and p.strip()]
+            phon = next((p for p in prons if p.startswith("/")), prons[0] if prons else None)
+            if phon:
+                ipa.setdefault(accent_of(named.get("a")) or line_acc or "any", phon)
+        for m in re.finditer(r"\{\{audio\|en\|([^|}]+)([^}]*)\}\}", line):
+            name, rest = m.group(1).strip(), m.group(2)
+            low = name.lower()
+            acc = "us" if low.startswith("en-us") else "uk" if low.startswith(("en-uk", "en-gb")) else None
+            audio.setdefault(acc or accent_of(rest) or line_acc or "any", name)
+    return ipa, audio
+
+
+def arabic_translations(sec):
+    """Arabic from the Translations tables: [(meaning, [terms])]"""
+    out, gloss = [], ""
+    for line in sec.splitlines():
+        if line.startswith("{{trans-bottom"):
+            gloss = ""
+            continue
+        m = re.match(r"\{\{(?:check)?trans-top[\w-]*(?:\|([^}]*))?\}\}", line.strip())
+        if m:
+            parts = [p for p in (m.group(1) or "").split("|") if "=" not in p]
+            gloss = text_of(parts[0]) if parts else ""
+            continue
+        m = re.match(r"\*\s*Arabic:\s*(.*)", line)
+        if m:
+            terms = [t.strip() for t in re.findall(r"\{\{tt?\+?\|ar\|([^|}]+)", m.group(1))]
+            if terms:
+                out.append((gloss, terms))
+    return out
+
+
+def definitions(title):
+    data = get_json(f"https://en.wiktionary.org/api/rest_v1/page/definition/{page(title)}")
+    senses = []
+    for block in data.get("en", []):
+        pos = block.get("partOfSpeech", "").lower()
+        for d in block.get("definitions", []):
+            raw = d.get("definition", "")
+            text = text_of(re.sub(r"<(ol|ul|dl)\b.*?</\1>", "", raw, flags=re.S))  # without its sub-senses
+            if not text:
+                continue
+            lemma = re.search(r'form-of-definition-link.*?title="([^"#]+)', raw)
+            senses.append({
+                "pos": pos,
+                "text": text,
+                "examples": [t for t in map(text_of, d.get("examples") or []) if t],
+                "lemma": html.unescape(lemma.group(1)) if lemma else None,
+            })
+    if not senses:
+        raise NotFound(title)
+    return senses
+
+
+def wiktionary(title):
+    """Cached for 30 days, so looking a word up again costs no requests."""
+    cache = CACHE / "wiki" / (page(title) + ".json")
+    try:
+        if time.time() - cache.stat().st_mtime < 30 * 86400:
+            return json.loads(cache.read_text())
+    except (OSError, ValueError):
+        pass
+    with ThreadPoolExecutor(2) as ex:
+        f_src = ex.submit(wikitext, title)
+        senses = definitions(title)  # NotFound / Offline / Busy go to the caller
+        try:
+            sec, complete = english(f_src.result()), True
+        except NotFound:
+            sec, complete = "", True
+        except (Offline, Busy):  # no IPA/recordings/Arabic this time; still show the meaning
+            sec, complete = "", False
+    if "translation subpage" in sec:
+        try:
+            sec += english(wikitext(title + "/translations"))
+        except NotFound:
+            pass
+        except (Offline, Busy):
+            complete = False
+    ipa, audio = pronunciation(sec)
+    result = {"title": title, "senses": senses, "ipa": ipa, "audio": audio, "ar": arabic_translations(sec)}
+    if complete:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(result, ensure_ascii=False))
+    return result
+
+
+# ---------------------------------------------------------------- Google (translate-shell) and DeepL
+
+
+def google(text):
+    """Arabic from Google through translate-shell -> (translation, [(pos, [terms])]) or None"""
+    if not shutil.which("trans"):
+        return None
+    try:
+        r = subprocess.run(["trans", "-no-ansi", "-no-bidi", "-dump", "en:ar", text],
+                           capture_output=True, text=True, timeout=12)
+        out = r.stdout  # the raw response can carry HTTP chunk sizes ("49d") around the JSON
+        data = json.loads(out[out.find("["):out.rfind("]") + 1])
+        main = "".join(s[0] for s in data[0] if isinstance(s, list) and s and isinstance(s[0], str))
+        dic = []
+        if len(data) > 1 and isinstance(data[1], list):
+            for e in data[1]:
+                if isinstance(e, list) and len(e) > 1 and isinstance(e[0], str) and isinstance(e[1], list):
+                    dic.append((e[0], [t for t in e[1] if isinstance(t, str)]))
+        return (main.strip(), dic) if main.strip() else None
+    except (subprocess.SubprocessError, ValueError, IndexError, TypeError):
+        pass
+    try:  # older or changed output: brief mode still gives the main translation
+        # -no-bidi: without it trans reverses Arabic for terminals, and rofi would reverse it back
+        r = subprocess.run(["trans", "-b", "-no-ansi", "-no-bidi", "en:ar", text],
+                           capture_output=True, text=True, timeout=12)
+        return (fix_arabic(r.stdout.strip()), []) if r.returncode == 0 and r.stdout.strip() else None
+    except subprocess.SubprocessError:
+        return None
+
+
+def deepl(text):
+    key_file = CONF / "deepl.key"
+    if not key_file.exists():
+        return None
+    key = key_file.read_text().strip()
+    host = "api-free.deepl.com" if key.endswith(":fx") else "api.deepl.com"
+    req = urllib.request.Request(
+        f"https://{host}/v2/translate",
+        data=json.dumps({"text": [text], "target_lang": "AR"}).encode(),
+        headers={"Authorization": f"DeepL-Auth-Key {key}", "Content-Type": "application/json", "User-Agent": UA},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return json.load(r)["translations"][0]["text"]
+    except Exception:  # bad key, quota, offline: fall back to Google
+        return None
+
+
+# ---------------------------------------------------------------- lookup
+
+
+WORDISH = re.compile(r"[A-Za-z][A-Za-z'’\-]*(?: [A-Za-z][A-Za-z'’\-]*){0,3}")
+PUNCT = " \t\n.,;:!?\"'()[]{}<>“”‘’«»—–-…*_/\\"
+
+
+def clean(text):
+    return " ".join((text or "").split())[:1500]
+
+
+def lookup_word(word):
+    """-> entry dict. Raises NotFound or Offline."""
+    with ThreadPoolExecutor(1) as ex:
+        f_google = ex.submit(google, word)
+        wk, problem = None, None
+        for cand in dict.fromkeys([word.lower(), word]):  # "Running" at a sentence start is "running"
+            try:
+                wk = wiktionary(cand)
+                break
+            except NotFound:
+                continue
+            except (Offline, Busy) as err:
+                problem = err
+                break
+        g = f_google.result()
+    if wk is None and (problem or g is None):
+        raise problem or NotFound(word)
+    if wk is None:
+        wk = {"title": word.lower(), "senses": [], "ipa": {}, "audio": {}, "ar": []}
+
+    senses = wk["senses"]
+    form_of = senses and all(s["lemma"] for s in senses)
+    if form_of and senses[0]["lemma"].lower() != wk["title"].lower():  # "running" -> also show "run"
+        try:
+            base = wiktionary(senses[0]["lemma"])
+            senses = senses[:1] + [s for s in base["senses"] if not s["lemma"]]
+            wk["ar"] = wk["ar"] or base["ar"]
+            for k in ("ipa", "audio"):
+                wk[k] = wk[k] or base[k]
+        except (NotFound, Offline, Busy):
+            pass
+
+    arabic, seen = [], set()
+    candidates = []
+    if g:
+        candidates.append(g[0])
+        for _pos, terms in g[1]:
+            candidates += terms[:4]
+    for _gloss, terms in wk["ar"]:
+        candidates += terms
+    for t in candidates:
+        if t and bare(t) not in seen and bare(t) != bare(word):
+            seen.add(bare(t))
+            arabic.append(t)
+
+    example = next((ex for s in senses for ex in s["examples"] if len(ex) <= 160), "")
+    ipa, audio = wk["ipa"], wk["audio"]
+    return {
+        "word": wk["title"],
+        "ipa": {"us": ipa.get("us") or ipa.get("any"), "uk": ipa.get("uk") or ipa.get("any")},
+        "audio": {"us": audio.get("us") or audio.get("any"), "uk": audio.get("uk") or audio.get("any")},
+        "arabic": arabic[:8],
+        "arabic_by_meaning": wk["ar"][:4],
+        "senses": [{"pos": s["pos"], "text": s["text"]} for s in senses[:6]],
+        "example": example,
+    }
+
+
+def translate_sentence(text):
+    ar = deepl(text)
+    if ar:
+        return ar, "DeepL"
+    if not shutil.which("trans"):
+        raise NotFound("translate-shell is not installed")
+    g = google(text)
+    if g:
+        return g[0], "Google"
+    raise Offline(text)
+
+
+def resolve(text):
+    """-> ("word", entry) | ("sentence", (text, arabic, source)) | ("offline", text) | ("notfound", text)"""
+    word = text.strip(PUNCT)
+    word = re.sub(r"['’]s$", "", word)
+    if WORDISH.fullmatch(word):
+        try:
+            return "word", lookup_word(word)
+        except (Offline, Busy) as err:
+            saved = load_words().get(word.lower())
+            if saved:
+                return "word", saved
+            return ("busy", word) if isinstance(err, Busy) else ("offline", word)
+        except NotFound:
+            if " " not in word:
+                return "notfound", word
+    try:
+        ar, source = translate_sentence(text)
+        return "sentence", (text, ar, source)
+    except NotFound as err:
+        return "notool", str(err)
+    except Offline:
+        return "offline", text
+
+
+# ---------------------------------------------------------------- audio
+
+
+_player = None
+
+
+def play(cmd):
+    global _player
+    if _player and _player.poll() is None:
+        _player.terminate()
+    _player = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def mpv(path):
+    return ["mpv", "--no-video", "--really-quiet", "--no-terminal", str(path)]
+
+
+def recording(name):
+    """Wikimedia Commons recording -> local file (cached)."""
+    dest = CACHE / "audio" / name.replace("/", "_")
+    if not dest.exists():
+        data = get("https://commons.wikimedia.org/wiki/Special:FilePath/" + page(name), timeout=10)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.with_suffix(".part").write_bytes(data)
+        dest.with_suffix(".part").replace(dest)
+    return dest
+
+
+def tts_file(text, accent):
+    """A computer voice reading `text`: Google's voice (online), else espeak-ng. -> path or None"""
+    tl = "en-GB" if accent == "uk" else "en-US"
+    dest = CACHE / "tts" / f"{abs(hash((text, tl))) % 10**12}-{accent}.mp3"
+    if dest.exists():
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.which("trans"):
+        try:
+            subprocess.run(["trans", "-no-translate", "-no-ansi", "-b", "-download-audio-as", str(dest),
+                            f"{tl}:{tl}", text], capture_output=True, timeout=15)
+            if dest.exists() and dest.stat().st_size > 1000:
+                return dest
+            dest.unlink(missing_ok=True)
+        except subprocess.SubprocessError:
+            pass
+    if shutil.which("espeak-ng"):
+        wav = dest.with_suffix(".wav")
+        voice = "en-gb" if accent == "uk" else "en-us"
+        subprocess.run(["espeak-ng", "-v", voice, "-s", "150", "-w", str(wav), text], capture_output=True)
+        if wav.exists():
+            return wav
+    return None
+
+
+def speak(entry, accent):
+    """entry: a word entry or a plain string."""
+    if not shutil.which("mpv"):
+        notify("Can't play sound", "Install mpv:  sudo pacman -S mpv")
+        return
+    path = None
+    if isinstance(entry, dict):
+        local = (entry.get("local_audio") or {}).get(accent)
+        if local and Path(local).exists():
+            path = local
+        elif entry["audio"].get(accent):
+            try:
+                path = recording(entry["audio"][accent])
+            except (Offline, NotFound, Busy):
+                path = None
+        text = entry["word"]
+    else:
+        text = entry
+    path = path or tts_file(text, accent)
+    if path:
+        play(mpv(path))
+    else:
+        notify("Can't speak", "Install espeak-ng for the offline voice:  sudo pacman -S espeak-ng")
+
+
+# ---------------------------------------------------------------- saved words and Anki
+
+
+def load_words():
+    try:
+        words = json.loads(WORDS.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    for w in words.values():  # words saved before the reversed-Arabic fix
+        w["arabic"] = [fix_arabic(t) for t in w.get("arabic", [])]
+    return words
+
+
+def store_words(words):
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = WORDS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(words, ensure_ascii=False, indent=1))
+    tmp.replace(WORDS)
+
+
+def anki(action, timeout=4, **params):
+    body = json.dumps({"action": action, "version": 6, "params": params}).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(ANKI_URL, body), timeout=timeout) as r:
+            res = json.load(r)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise AnkiError("Anki is not running") from e
+    if res.get("error"):
+        raise AnkiError(res["error"])
+    return res["result"]
+
+
+def anki_up():
+    try:
+        anki("version", timeout=0.4)
+        return True
+    except AnkiError:
+        return False
+
+
+def ensure_anki():
+    """Start Anki if needed and wait for AnkiConnect. -> True when ready."""
+    if anki_up():
+        return True
+    if not shutil.which("anki"):
+        notify("Anki is not installed", "sudo pacman -S anki")
+        return False
+    subprocess.Popen(["anki"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(90):
+        time.sleep(0.5)
+        if anki_up():
+            return True
+    notify("Anki can't be reached",
+           f"Install AnkiConnect in Anki: Tools → Add-ons → Get Add-ons → code {ANKICONNECT}, then restart Anki.")
+    return False
+
+
+CARD_CSS = """.card { font-family: "Noto Sans", sans-serif; font-size: 22px; text-align: center;
+  color: #e6e6e6; background: #1e2030; }
+.word { font-size: 38px; font-weight: bold; }
+.ipa { color: #7aa2f7; margin-top: 6px; }
+.ar { direction: rtl; font-family: "Noto Naskh Arabic", serif; font-size: 30px; margin: 10px 0; }
+.meaning { text-align: left; font-size: 18px; margin: 10px auto; max-width: 640px; }
+.ex { font-style: italic; color: #9ca0b0; font-size: 18px; }"""
+FRONT = '<div class="word">{{Word}}</div><div class="ipa">{{IPA}}</div>{{Audio}}'
+BACK = ('{{FrontSide}}<hr id="answer"><div class="ar">{{Arabic}}</div>'
+        '<div class="meaning">{{Meaning}}</div><div class="ex">{{Example}}</div>')
+
+
+def ensure_model():
+    if MODEL not in anki("modelNames"):
+        anki("createModel", modelName=MODEL, inOrderFields=FIELDS, css=CARD_CSS, isCloze=False,
+             cardTemplates=[{"Name": "Word → Arabic", "Front": FRONT, "Back": BACK}])
+    anki("createDeck", deck=DECK)
+
+
+def ipa_text(e):
+    us, uk = e["ipa"].get("us"), e["ipa"].get("uk")
+    if us and uk and us != uk:
+        return f"US {us}  ·  UK {uk}"
+    return us or uk or ""
+
+
+def add_to_anki(e):
+    ensure_model()
+    esc = lambda s: html.escape(s, quote=False)
+    note = {
+        "deckName": DECK,
+        "modelName": MODEL,
+        "fields": {
+            "Word": esc(e["word"]),
+            "IPA": esc(ipa_text(e)),
+            "Arabic": esc("، ".join(e["arabic"][:5])),
+            "Meaning": "<br>".join(f"<i>{esc(s['pos'])}</i> {esc(s['text'])}" for s in e["senses"][:3]),
+            "Example": esc(e.get("example", "")),
+            "Audio": "",
+        },
+        "tags": ["vocab"],
+        "options": {"allowDuplicate": False, "duplicateScope": "deck"},
+    }
+    audio = (e.get("local_audio") or {})
+    path = audio.get("us") or audio.get("uk")
+    if path and Path(path).exists():
+        note["audio"] = [{"path": path, "filename": f"vocab-{Path(path).name}", "fields": ["Audio"]}]
+    try:
+        anki("addNote", note=note)
+    except AnkiError as err:
+        if "duplicate" not in str(err):
+            raise
+
+
+def save(e):
+    """Keep the word locally (with its audio) and add it to Anki, or queue it for later."""
+    key = e["word"].lower()
+    adir = DATA / "audio"
+    adir.mkdir(parents=True, exist_ok=True)
+    local = {}
+    slug = re.sub(r"[^a-z0-9]+", "-", key).strip("-") or "word"
+    for acc in ("us", "uk"):
+        src = None
+        if e["audio"].get(acc):
+            try:
+                src = recording(e["audio"][acc])
+            except (Offline, NotFound, Busy):
+                src = None
+        if src is None and acc == "us":
+            src = tts_file(e["word"], acc)
+        if src:
+            dest = adir / f"{slug}-{acc}{Path(src).suffix}"
+            shutil.copyfile(src, dest)
+            local[acc] = str(dest)
+    e = dict(e, local_audio=local, added=time.strftime("%Y-%m-%d %H:%M"), in_anki=False)
+    words = load_words()
+    words[key] = e
+    store_words(words)
+    if anki_up():
+        try:
+            add_to_anki(e)
+            mark_in_anki([key])
+            notify(f"Saved “{e['word']}”", f"Added to Anki (deck {DECK}).")
+            return
+        except AnkiError as err:
+            notify(f"Saved “{e['word']}” here, not in Anki", str(err))
+            return
+    notify(f"Saved “{e['word']}”", "Anki is closed: it will be added the next time Anki is open.")
+    start_waiter()
+
+
+def mark_in_anki(keys):
+    words = load_words()
+    for k in keys:
+        if k in words:
+            words[k]["in_anki"] = True
+    store_words(words)
+
+
+def pending():
+    return [k for k, w in load_words().items() if not w.get("in_anki")]
+
+
+def flush(wait=False):
+    """Add the words saved while Anki was closed. --wait: keep checking until Anki opens."""
+    if wait:
+        DATA.mkdir(parents=True, exist_ok=True)
+        lock = open(DATA / ".flush.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # another one is already waiting
+    deadline = time.time() + 24 * 3600
+    while True:
+        keys = pending()
+        if not keys:
+            return
+        if anki_up():
+            words, done = load_words(), []
+            for k in keys:
+                try:
+                    add_to_anki(words[k])
+                    done.append(k)
+                except AnkiError as err:
+                    notify("Couldn't add saved words to Anki", str(err))
+                    break
+            mark_in_anki(done)
+            if done:
+                notify(f"Added {len(done)} saved word{'s' * (len(done) > 1)} to Anki", ", ".join(done[:8]))
+            return
+        if not wait or time.time() > deadline:
+            return
+        time.sleep(15)
+
+
+def start_waiter():
+    subprocess.Popen([sys.executable, os.path.realpath(__file__), "flush", "--wait"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+# ---------------------------------------------------------------- rofi
+
+
+def notify(title, body=""):
+    subprocess.run(["notify-send", "-a", "Vocab", title, body], check=False)
+
+
+def esc(s):
+    return html.escape(str(s), quote=False)
+
+
+def rofi(rows, mesg=None, prompt="vocab", theme=THEME, custom=False, selected=0):
+    """-> (row index or -1 for typed text, typed text), or (None, "") on Esc."""
+    cmd = ["rofi", "-dmenu", "-i", "-markup-rows", "-format", "i f", "-p", prompt,
+           "-selected-row", str(selected), "-theme-str", theme]
+    if mesg:
+        cmd += ["-mesg", mesg]
+    if not custom:
+        cmd.append("-no-custom")
+    r = subprocess.run(cmd, input="\n".join(rows), capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None, ""
+    idx, _, typed = r.stdout.rstrip("\n").partition(" ")
+    try:
+        return int(idx), typed
+    except ValueError:
+        return -1, typed
+
+
+def ask(prompt="Look up"):
+    _, typed = rofi([], prompt=prompt, theme=ASK_THEME, custom=True)
+    return clean(typed)
+
+
+def label(name):
+    return f'<span foreground="{DIM}">{esc(name.ljust(LABEL))}</span>'
+
+
+def para(name, text, italic=False):
+    lines = textwrap.wrap(text, WRAP - LABEL) or [""]
+    fmt = (lambda s: f"<i>{esc(s)}</i>") if italic else esc
+    return [label(name) + fmt(lines[0])] + [" " * LABEL + fmt(line) for line in lines[1:]]
+
+
+def card_markup(e):
+    head = f'<span size="x-large" weight="bold">{esc(e["word"])}</span>'
+    if ipa_text(e):
+        head += f'   <span foreground="{BLUE}">{esc(ipa_text(e))}</span>'
+    if e["senses"]:
+        head += f"   <i>{esc(e['senses'][0]['pos'])}</i>"
+    lines = [head, ""]
+    if e["arabic"]:
+        lines += [label("Arabic") + esc("  ·  ".join(e["arabic"][:6]))]
+    several_pos = len({s["pos"] for s in e["senses"][:3]}) > 1
+    for i, s in enumerate(e["senses"][:3]):
+        extra = f"  ({s['pos']})" if several_pos else ""
+        lines += para("Meaning" if i == 0 else "", f"{i + 1}. {s['text']}{extra}")
+    if not e["senses"]:
+        lines += [label("Meaning") + f'<span foreground="{DIM}">not in Wiktionary</span>']
+    if e.get("example"):
+        lines += para("Example", e["example"], italic=True)
+    return "\n".join(lines)
+
+
+def plain(markup):
+    return html.unescape(re.sub(r"<[^>]+>", "", markup))
+
+
+ACCENTS = {"en-us": "us", "en-uk": "uk", "en-gb": "uk", "en-au": "Australian", "en-ca": "Canadian",
+           "en-nz": "New Zealand", "en-ie": "Irish", "en-in": "Indian", "en-za": "South African"}
+
+
+def recording_label(name, acc):
+    """'real recording', or which accent it really is when Wiktionary had no US/UK one."""
+    if not name:
+        return "computer voice"
+    real = next((v for k, v in ACCENTS.items() if name.lower().startswith(k)), None)
+    if real in (None, acc):
+        return "real recording"
+    if real in ("us", "uk"):
+        return f"real recording, {real.upper()} accent"
+    return f"real recording, {real} accent"
+
+
+def word_card(e, from_list=False):
+    """Show one word with its actions. Returns when closed."""
+    sel = 0
+    while True:
+        words = load_words()
+        saved = words.get(e["word"].lower())
+        if saved and not from_list:
+            e = dict(e, local_audio=saved.get("local_audio"))
+        rows, acts = [], []
+        for acc in ("us", "uk"):
+            kind = recording_label(e["audio"].get(acc), acc)
+            rows.append(f'▶  Speak {acc.upper()}   <span alpha="55%">{kind}</span>')
+            acts.append(("speak", acc))
+        if saved:
+            state = "in Anki" if saved.get("in_anki") else "waiting for Anki to open"
+            rows.append(f'✓  Saved   <span alpha="55%">{state}</span>    Open in Anki')
+            acts.append(("open", None))
+        else:
+            rows.append("★  Save to Anki")
+            acts.append(("save", None))
+        if e["arabic"]:
+            rows.append("⧉  Copy Arabic")
+            acts.append(("copy", None))
+        rows.append("↗  Open in Wiktionary")
+        acts.append(("wiki", None))
+        if from_list:
+            rows.append("←  Back")
+            acts.append(("back", None))
+
+        i, _ = rofi(rows, mesg=card_markup(e), theme=CARD_THEME, selected=sel)
+        if i is None or i < 0:
+            return
+        sel = i
+        act, arg = acts[i]
+        if act == "speak":
+            speak(e, arg)
+        elif act == "save":
+            save(e)
+        elif act == "open":
+            if ensure_anki():
+                anki("guiBrowse", query=f'deck:"{DECK}" "Word:{e["word"]}"')
+            return
+        elif act == "copy":
+            subprocess.run(["wl-copy", "، ".join(e["arabic"][:5])], check=False)
+            notify("Arabic copied", "، ".join(e["arabic"][:5]))
+            return
+        elif act == "wiki":
+            subprocess.Popen(["xdg-open", f"https://en.wiktionary.org/wiki/{page(e['word'])}#English"],
+                             start_new_session=True)
+            return
+        elif act == "back":
+            return
+
+
+STOP = set("""about above after again against also although among another because been before being
+below between both could does doing down during each either every from further have having here
+into itself just more most much must neither none once only other ought ours over same should
+since some such than that their theirs them then there these they this those through under until
+upon very want were what when where which while whom whose will with within without would your
+yours yourself""".split())
+
+
+def sentence_card(text, ar, source):
+    words = []
+    for w in re.findall(r"[A-Za-z][A-Za-z'’\-]+", text):
+        w = re.sub(r"['’]s$", "", w)
+        if len(w) >= 4 and w.lower() not in STOP and w.lower() not in [x.lower() for x in words]:
+            words.append(w)
+    sel = 0
+    while True:
+        mesg = "\n".join(
+            para("English", text[:700], italic=True) + [""]
+            + [label("Arabic") + f'<span alpha="55%">{esc(source)}</span>']
+            + [esc(line) for line in textwrap.wrap(ar, WRAP)]
+        )
+        rows = ["▶  Speak US", "▶  Speak UK", "⧉  Copy Arabic"]
+        rows += [f'⌕  {esc(w)}   <span alpha="55%">look up</span>' for w in words[:14]]
+        i, _ = rofi(rows, mesg=mesg, theme=CARD_THEME, selected=sel)
+        if i is None or i < 0:
+            return
+        sel = i
+        if i < 2:
+            speak(text, ("us", "uk")[i])
+        elif i == 2:
+            subprocess.run(["wl-copy", ar], check=False)
+            notify("Arabic copied", ar[:200])
+            return
+        else:
+            lookup_ui(words[i - 3])
+
+
+def message_card(msg, speak_text=None):
+    rows = ["▶  Speak US   <span alpha=\"55%\">computer voice</span>",
+            "▶  Speak UK   <span alpha=\"55%\">computer voice</span>"] if speak_text else []
+    while True:
+        i, _ = rofi(rows or ["Close"], mesg=msg, theme=CARD_THEME)
+        if i is None or i < 0 or not rows:
+            return
+        speak(speak_text, ("us", "uk")[i])
+
+
+def lookup_ui(text):
+    text = clean(text) or ask()
+    if not text:
+        return
+    kind, data = resolve(text)
+    if kind == "word":
+        word_card(data)
+    elif kind == "sentence":
+        sentence_card(*data)
+    elif kind == "busy":
+        message_card(f"Wiktionary is busy right now (too many requests). Try “{esc(data)}” again in a minute.", data)
+    elif kind == "notool":
+        message_card(f"Can't translate sentences yet: {esc(data)}.\nsudo pacman -S translate-shell")
+    elif kind == "notfound":
+        message_card(f"No dictionary entry for “<b>{esc(data)}</b>”. Check the spelling.", data)
+    else:
+        message_card(f"<b>No internet connection</b>, so “{esc(data[:80])}” can't be looked up.\n"
+                     "Your saved words still work: Super+Space → Vocab.", data)
+
+
+def list_menu():
+    sel = 0
+    while True:
+        words = load_words()
+        order = sorted(words, key=lambda k: words[k].get("added", ""), reverse=True)
+        due = ""
+        if anki_up():
+            try:
+                n = len(anki("findCards", query=f'deck:"{DECK}" is:due'))
+                due = f'   <span alpha="55%">{n} due</span>'
+            except AnkiError:
+                pass
+        rows = ["⌕  Look up a new word…", f"↻  Review now{due}"]
+        for k in order:
+            w = words[k]
+            wait = '   <span alpha="55%">waiting for Anki</span>' if not w.get("in_anki") else ""
+            rows.append(f"<b>{esc(w['word'])}</b>   <span alpha=\"55%\">{esc(ipa_text(w))}</span>   "
+                        f"{esc('، '.join(w['arabic'][:3]))}{wait}")
+        mesg = (f"{len(words)} saved word{'s' * (len(words) != 1)}  ·  type to search  ·  "
+                "Ctrl+Enter looks up what you typed")
+        i, typed = rofi(rows, mesg=f'<span foreground="{DIM}">{esc(mesg)}</span>', prompt="Vocab",
+                        custom=True, selected=sel)
+        if i is None:
+            return
+        sel = max(i, 0)
+        if i == -1:
+            lookup_ui(typed)
+        elif i == 0:
+            lookup_ui(ask())
+        elif i == 1:
+            if ensure_anki():
+                flush()
+                anki("guiDeckReview", name=DECK)
+            return
+        else:
+            word_card(words[order[i - 2]], from_list=True)
+
+
+def selection():
+    try:
+        r = subprocess.run(["wl-paste", "--primary", "--no-newline"], capture_output=True, text=True, timeout=2)
+        return r.stdout if r.returncode == 0 else ""
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return ""
+
+
+# ---------------------------------------------------------------- terminal
+
+
+def print_lookup(text):
+    """Print to the terminal. COSMIC Terminal can't lay out right-to-left text, so on a terminal the
+    lines go through fribidi, which puts the Arabic letters in display order (the job rofi does itself)."""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _print_lookup(text)
+    out = buf.getvalue()
+    if sys.stdout.isatty() and shutil.which("fribidi"):
+        r = subprocess.run(["fribidi", "--ltr", "--nopad", "--nobreak"], input=out,
+                           capture_output=True, text=True)
+        out = r.stdout if r.returncode == 0 else out
+    sys.stdout.write(out)
+
+
+def _print_lookup(text):
+    kind, data = resolve(clean(text))
+    if kind == "word":
+        print(plain(card_markup(data)))
+        rec = [a.upper() for a in ("us", "uk") if data["audio"].get(a)]
+        print(f"\nRecordings: {', '.join(rec) or 'none (computer voice)'}")
+        for gloss, terms in data["arabic_by_meaning"]:
+            print(f"  {gloss or '-'}: {'، '.join(terms)}")
+    elif kind == "sentence":
+        print(f"{data[0]}\n\n{data[1]}\n({data[2]})")
+    elif kind == "notfound":
+        print(f"No dictionary entry for “{data}”.")
+    elif kind == "notool":
+        print(data)
+    elif kind == "busy":
+        print("Wiktionary is busy (rate limit). Try again in a minute.")
+    else:
+        print("No internet connection.")
+
+
+def main(argv):
+    cmd = argv[0] if argv else "lookup"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    if cmd == "flush":
+        flush(wait="--wait" in argv)
+        return
+    if pending():
+        if anki_up():
+            flush()
+        else:
+            start_waiter()
+    if cmd == "list":
+        list_menu()
+    elif cmd == "lookup":
+        lookup_ui(" ".join(argv[1:]) or selection())
+    elif cmd == "print":
+        print_lookup(" ".join(argv[1:]))
+    elif cmd == "speak":
+        kind, data = resolve(argv[1])
+        speak(data if kind == "word" else argv[1], argv[2] if len(argv) > 2 else "us")
+        if _player:
+            _player.wait()
+    elif cmd == "save":
+        kind, data = resolve(" ".join(argv[1:]))
+        if kind != "word":
+            sys.exit(f"Can't save: {kind}")
+        save(data)
+    else:
+        lookup_ui(" ".join(argv))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

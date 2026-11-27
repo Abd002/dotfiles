@@ -12,6 +12,12 @@ return {
       dependencies = { 'rafamadriz/friendly-snippets' },
       config = function()
         local luasnip = require 'luasnip'
+        -- Forget a snippet (e.g. a function's argument placeholders) once the cursor leaves it or its
+        -- text is deleted. Otherwise Tab later jumps back to an old leftover placeholder elsewhere.
+        luasnip.config.setup {
+          region_check_events = 'CursorMoved,CursorMovedI',
+          delete_check_events = 'TextChanged,InsertLeave',
+        }
         require('luasnip.loaders.from_vscode').lazy_load()
 
         -- "template" snippet in C++ files: your competitive-programming template

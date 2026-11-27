@@ -1,0 +1,22 @@
+#!/bin/bash
+# Keep the screens' layout starting at 0,0 on COSMIC.
+# COSMIC remembers positions per set of connected screens, and with the laptop panel switched off it can
+# leave the external screen at x=1920. Windows games under Xwayland/Wine then put their mouse clicks in the
+# wrong place (e.g. Rocket League menus don't react). This moves all switched-on screens together so the
+# top-left one sits at 0,0, whatever screens are used. Checks every 3 s; cosmic-randr is cheap.
+while true; do
+    layout=$(cosmic-randr list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '
+        /^[A-Za-z0-9-]+ \((enabled|disabled)\)/ { name=$1; on=($2=="(enabled)") }
+        /^ *Position:/ && on { split($2, p, ","); print name, p[1], p[2] }')
+    if [ -n "$layout" ]; then
+        minx=$(awk 'NR==1||$2<m{m=$2} END{print m}' <<<"$layout")
+        miny=$(awk 'NR==1||$3<m{m=$3} END{print m}' <<<"$layout")
+        if [ "$minx" != 0 ] || [ "$miny" != 0 ]; then
+            while read -r name x y; do
+                cosmic-randr position "$name" $((x - minx)) $((y - miny))
+            done <<<"$layout"
+            echo "$(date '+%F %T') moved screens so the layout starts at 0,0"
+        fi
+    fi
+    sleep 3
+done

@@ -82,10 +82,13 @@ local function rounded(cr, x, y, w, h, r)
   cairo_close_path(cr)
 end
 
+-- One extents struct, reused: conky's cairo_text_extents_t:create() allocates memory that Lua's
+-- garbage collector never frees, so creating one per call leaked ~100 MB a day.
+local ext = cairo_text_extents_t:create()
+
 local function text(cr, s, x, y, size, color, alpha, weight, align)
   cairo_select_font_face(cr, FONT, CAIRO_FONT_SLANT_NORMAL, weight or CAIRO_FONT_WEIGHT_NORMAL)
   cairo_set_font_size(cr, size)
-  local ext = cairo_text_extents_t:create()
   cairo_text_extents(cr, s, ext)
   if align == 'right' then
     x = x - ext.x_advance

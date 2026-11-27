@@ -40,9 +40,11 @@ return {
             },
           },
           -- Check/Clippy settings
+          -- No extraArgs: rust-analyzer already adds --all-targets / --all-features from the cargo
+          -- settings above, and cargo refuses the flags twice ("cannot be used multiple times"),
+          -- which silently stopped every check, so no compiler errors reached Neovim.
           check = {
             command = 'clippy',
-            extraArgs = { '--all-targets', '--all-features' },
           },
           checkOnSave = true,
           

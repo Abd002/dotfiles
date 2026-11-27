@@ -42,14 +42,17 @@ After the first install:
 | `.tmux.conf` | `~/.tmux.conf` | link |
 | `starship/` | `~/.config/starship` | link |
 | `rofi/` | `~/.config/rofi` | link |
+| `rofi/scripts/vocab` | `~/.local/bin/vocab` | link (English vocab helper, also usable from the terminal) |
 | `.clang-format` | `~/.clang-format` | link |
 | `conky/` | `~/.config/conky` | link |
 | `conky/conky.service` | `~/.config/systemd/user/conky.service` | link, enabled (starts the widget at login) |
+| `aim/` (Rust source) | `~/.local/bin/desktop-aim` + `~/.config/systemd/user/desktop-aim.service` | built by `install.sh`, service enabled |
+| `cosmic/mouse.ron` | `~/.config/cosmic/com.system76.CosmicComp/v1/input_default` | copied (mouse acceleration off) |
 | `cosmic/shortcuts.ron` | `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom` | copied, `@HOME@` replaced |
 
 Because most files are links, editing `~/.config/nvim/...` edits this repo directly. Commit from `~/dotfiles`.
 
-The COSMIC shortcuts are copied instead, because the settings app rewrites that file. If you change shortcuts in
+The COSMIC shortcuts and mouse settings are copied instead, because the settings app rewrites that file. If you change shortcuts in
 COSMIC Settings, copy the file back into `cosmic/shortcuts.ron` (and put `@HOME@` back in place of your home path).
 
 ## fish
@@ -113,14 +116,49 @@ Requires **Neovim 0.12+**. Plugins are managed by lazy.nvim and pinned in `nvim/
 
 | Shortcut | Action |
 |---|---|
-| `Super+Space` | rofi hub: Apps, Projects, Snippets, Todo |
+| `Super+Space` | rofi hub: Apps, Projects, Snippets, Todo, Vocab |
 | `Super+Return` | COSMIC Terminal |
+| `Super+D` | Vocab: look up the selected English text (D for dictionary) |
 
 - **Projects** opens a saved folder in Neovim inside tmux (list in `~/.projects.txt`).
 - **Snippets** copies a saved text to the clipboard (list in `~/.notes.txt`).
 - **Todo** is a quick task list (`~/.todo`): type to add, select to remove.
 
 `Super+Space` replaces COSMIC's default "switch keyboard layout" shortcut.
+
+## English vocab helper (`rofi/scripts/vocab`)
+
+**Look up:** select a word or sentence anywhere (browser, PDF, terminal) and press `Super+D`.
+
+- A word shows its IPA (US and UK), several Arabic meanings, up to three English meanings and an example.
+  *Speak US / UK* plays a real human recording when Wiktionary has one, otherwise a computer voice.
+  *Save to Anki* keeps it. Inflected forms (`running`) also show the base word (`run`).
+- A sentence shows its Arabic translation, *Speak*, and each harder word of the sentence to look up on its own.
+- Nothing selected: a box opens to type the word. From a terminal: `vocab ubiquitous`, or `vocab print ubiquitous`
+  to print the result there.
+
+**Remember:** `Super+Space` → *Vocab* lists every saved word (`word /IPA/ Arabic`; type to search,
+`Ctrl+Enter` looks up what you typed). Pick one to hear it or open it in Anki; *Review now* starts Anki's review.
+
+| Part | Source |
+|---|---|
+| Meanings, examples, IPA, recordings, Arabic per meaning | Wiktionary (written by people; cached 30 days in `~/.cache/vocab`) |
+| Ranked Arabic meanings, sentences, computer voice | Google, through `translate-shell` |
+| Sentences (better Arabic) | DeepL, if `~/.config/vocab/deepl.key` exists |
+| Voice without internet | `espeak-ng` |
+
+Saved words: `~/.local/share/vocab/` (`words.json` + `audio/`), so the list and *Speak* work offline.
+In Anki they go to the deck **English**, note type **English Vocab** (Word, IPA, Arabic, Meaning, Example, Audio):
+the front shows the word and plays the recording, the back shows the Arabic and the meanings.
+Words saved while Anki is closed are added by themselves once Anki is open.
+
+One-time setup after `install.sh`:
+
+1. Open Anki once, then *Tools → Add-ons → Get Add-ons*, code **2055492159** (AnkiConnect), and restart Anki.
+2. Optional: a free DeepL API key from deepl.com/pro-api, saved with
+   `mkdir -p ~/.config/vocab && echo 'KEY' > ~/.config/vocab/deepl.key`.
+3. Optional, phone: install AnkiDroid and sign in to the same free AnkiWeb account (*Sync* in Anki).
+4. Optional, browser: the **Yomitan** extension (hover a word on any website, add it to Anki in one click).
 
 ## Desktop widget (conky)
 
@@ -135,6 +173,31 @@ health. It uses under 1% of one CPU core and about 40 MB of memory.
   reconfigures the screens (after login, or when a monitor is plugged in or out). Without it, conky stops
   drawing but keeps running. Stop it with `systemctl --user stop conky.service`.
 - COSMIC can't blur what is behind the card, so it is tinted glass rather than frosted glass.
+
+## Desktop aim trainer (aim/)
+
+[Project Aim](https://github.com/ahmadhayyan/project-aim)'s drill (MIT, by ahmadhayyan), rewritten as a tiny Rust program
+that lives on the wallpaper of the main screen (the external monitor when one is connected, else the laptop).
+
+- **Resting:** two balls sit faintly in the middle of the wallpaper, **2D** (left) and **3D** (right), with your
+  level and best under each. It uses no CPU at all: it draws once and sleeps until you point at a ball. Clicks
+  anywhere else go to the desktop as usual.
+- **2D:** you play right on the wallpaper with your normal cursor (it turns into a crosshair). The round starts at
+  once; each hit target jumps to a new spot. Windows stay above it, and it only redraws on a click or once a second.
+- **3D:** Project Aim's room. The mouse is captured and turns the camera, with a 5 s countdown first. Targets come
+  in three sizes (big, normal, small); a small one is worth more points.
+- Rounds last 60 s. Hit: +100 / size, miss: -(100 / base size) / 5.
+- **Getting harder:** targets shrink by a quarter during each round, and each mode has a level (1-15). 100+ hits at
+  85%+ accuracy levels you up (targets 10% smaller); under 60% accuracy or under 60 hits takes you down a level.
+- **Stop:** `Esc` or right-click (in 3D also Super / switching windows). After a round: click or `Esc` closes the
+  results, which show this round against your best, the level change and a chart of your last 20 rounds.
+- **Progress:** every finished round is added to `~/.local/state/desktop-aim/history.tsv` (levels and bests are
+  worked out from it). `desktop-aim --stats` prints your level, best and the last 10 rounds against the 10 before.
+- **Settings:** `~/.config/desktop-aim/config` (created on first run, every line explained): screen, sensitivity
+  (Project Aim's slider, 0.5 = 0.05° per mouse count), target size, colours, raw mouse input, the area to keep free
+  for the conky widget. Apply with `systemctl --user restart desktop-aim`.
+- Rebuild after editing the source: `./install.sh --skip-packages --skip-nvim` (or `cd aim && cargo build --release`).
+  Tests: `cargo test`. Off-screen checks: `desktop-aim --bench 1000`, `desktop-aim --dump DIR`.
 
 ## Legacy (not installed by `install.sh`)
 

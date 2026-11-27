@@ -1,0 +1,15 @@
+[Unit]
+Description=Desktop aim trainer (Project Aim drill on the wallpaper)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+# Start after COSMIC's desktop (cosmic-files-applet): both live on the bottom layer and the one created
+# last is on top. Started together at login, the desktop could end up above the targets and take the clicks.
+ExecStartPre=/bin/sleep 8
+ExecStart=%h/.local/bin/desktop-aim
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

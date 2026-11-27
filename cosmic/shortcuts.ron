@@ -13,4 +13,11 @@
         key: "Return",
         description: Some("terminal"),
     ): Spawn("cosmic-term"),
+    (
+        modifiers: [
+            Super,
+        ],
+        key: "d",
+        description: Some("vocab-lookup"),
+    ): Spawn("@HOME@/.config/rofi/scripts/vocab"),
 }

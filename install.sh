@@ -4,7 +4,7 @@
 # Safe to run again: links are refreshed, existing files are backed up first,
 # and packages/plugins that are already installed are skipped.
 #
-# Usage: ./install.sh [--skip-packages] [--skip-nvim] [--help]
+# Usage: ./install.sh [--skip-packages] [--skip-nvim] [--skip-aim] [--help]
 
 set -euo pipefail
 
@@ -12,6 +12,7 @@ DOTFILES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKUP_DIR="$HOME/.dotfiles-backup/$(date +%Y%m%d-%H%M%S)"
 SKIP_PACKAGES=0
 SKIP_NVIM=0
+SKIP_AIM=0
 
 PACKAGES=(
     # Shell & terminal tools
@@ -23,6 +24,8 @@ PACKAGES=(
     wl-clipboard rofi libnotify ttf-jetbrains-mono-nerd ttf-meslo-nerd
     # Desktop widget (glass system monitor)
     conky ttf-opensans
+    # English vocab helper (rofi/scripts/vocab): Google translate + voice, offline voice, audio player, flashcards
+    translate-shell espeak-ng mpv anki noto-fonts
 )
 
 # Treesitter parsers (keep in sync with nvim/lua/plugins/treesitter.lua)
@@ -42,6 +45,7 @@ for arg in "$@"; do
     case "$arg" in
     --skip-packages) SKIP_PACKAGES=1 ;;
     --skip-nvim) SKIP_NVIM=1 ;;
+    --skip-aim) SKIP_AIM=1 ;;
     -h | --help) usage ;;
     *)
         echo "unknown option: $arg" >&2
@@ -94,6 +98,7 @@ link_configs() {
         warn "could not enable conky.service; run: systemctl --user enable --now conky.service"
     link fish/conf.d "$HOME/.config/fish/conf.d"
     link fish/functions "$HOME/.config/fish/functions"
+    link rofi/scripts/vocab "$HOME/.local/bin/vocab"
 }
 
 # COSMIC keyboard shortcuts. Copied (not linked) because the path to the rofi script
@@ -113,7 +118,24 @@ install_cosmic_shortcuts() {
     fi
     mkdir -p "$(dirname "$dest")"
     printf '%s\n' "$rendered" >"$dest"
-    info "installed COSMIC shortcuts (Super+Space: rofi hub, Super+Return: terminal)"
+    info "installed COSMIC shortcuts (Super+Space: rofi hub, Super+Return: terminal, Super+D: vocab lookup)"
+}
+
+# Mouse: no acceleration (flat profile), so the same hand movement always moves the cursor the
+# same distance, like raw input in games. Copied, because COSMIC Settings rewrites the file.
+install_cosmic_mouse() {
+    local dest="$HOME/.config/cosmic/com.system76.CosmicComp/v1/input_default"
+    if [[ -f "$dest" ]] && cmp -s "$dest" "$DOTFILES/cosmic/mouse.ron"; then
+        return
+    fi
+    if [[ -e "$dest" ]]; then
+        mkdir -p "$BACKUP_DIR"
+        cp "$dest" "$BACKUP_DIR/cosmic-input_default"
+        warn "backed up existing COSMIC mouse settings to $BACKUP_DIR/cosmic-input_default"
+    fi
+    mkdir -p "$(dirname "$dest")"
+    cp "$DOTFILES/cosmic/mouse.ron" "$dest"
+    info "installed COSMIC mouse settings (acceleration off)"
 }
 
 setup_tmux() {
@@ -144,6 +166,26 @@ setup_nvim() {
         warn "some treesitter parsers failed; open nvim and run :TSUpdate"
 }
 
+# Desktop aim trainer (aim/): build the Rust program, install it, start it at login.
+build_aim() {
+    if ! command -v cargo >/dev/null; then
+        warn "cargo not found; skipping the desktop aim trainer"
+        return
+    fi
+    info "Building the desktop aim trainer"
+    if ! (cd "$DOTFILES/aim" && { cargo build --release --locked --offline 2>/dev/null || cargo build --release --locked; }); then
+        warn "desktop aim trainer failed to build; see: cd $DOTFILES/aim && cargo build --release"
+        return
+    fi
+    # a copy, so `cargo clean` can't break the running service
+    install -Dm755 "$DOTFILES/aim/target/release/desktop-aim" "$HOME/.local/bin/desktop-aim"
+    link aim/desktop-aim.service "$HOME/.config/systemd/user/desktop-aim.service"
+    systemctl --user daemon-reload 2>/dev/null &&
+        systemctl --user enable desktop-aim.service >/dev/null 2>&1 &&
+        systemctl --user restart desktop-aim.service >/dev/null 2>&1 ||
+        warn "run: systemctl --user enable --now desktop-aim.service"
+}
+
 set_login_shell() {
     local fish_path
     fish_path="$(command -v fish || true)"
@@ -166,8 +208,10 @@ check_git_identity() {
 [[ $SKIP_PACKAGES -eq 0 ]] && install_packages
 link_configs
 install_cosmic_shortcuts
+install_cosmic_mouse
 setup_tmux
 [[ $SKIP_NVIM -eq 0 ]] && setup_nvim
+[[ $SKIP_AIM -eq 0 ]] && build_aim
 set_login_shell
 check_git_identity
 

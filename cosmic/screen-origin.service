@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep the screen layout starting at 0,0 (fixes mouse clicks in Wine/Xwayland games)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/screen-origin
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
